@@ -212,3 +212,7 @@ JOIN employees e
 JOIN certifications c
     ON ec.certification_id = c.certification_id
 ORDER BY e.first_name, e.last_name, ec.certification_date;
+
+
+
+
