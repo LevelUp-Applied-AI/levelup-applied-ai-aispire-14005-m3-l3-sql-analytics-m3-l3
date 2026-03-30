@@ -214,5 +214,175 @@ JOIN certifications c
 ORDER BY e.first_name, e.last_name, ec.certification_date;
 
 
+-- ============================================================
+-- Stretch / Challenge Extensions
+-- ============================================================
+
+-- Tier 1 — At-risk projects
+SELECT
+    p.name AS project_name,
+    p.budget,
+    COALESCE(SUM(pa.hours_allocated), 0) AS total_allocated_hours,
+    ROUND((COALESCE(SUM(pa.hours_allocated), 0) / p.budget) * 100, 2) AS allocation_pct
+FROM projects p
+LEFT JOIN project_assignments pa
+    ON p.project_id = pa.project_id
+GROUP BY p.project_id, p.name, p.budget
+HAVING COALESCE(SUM(pa.hours_allocated), 0) > 0.8 * p.budget
+ORDER BY allocation_pct DESC;
 
 
+
+-- Tier 2 — Department summary view
+CREATE OR REPLACE VIEW department_summary_view AS
+SELECT
+    d.department_id,
+    d.name AS department_name,
+    COUNT(e.employee_id) AS employee_count,
+    COALESCE(SUM(e.salary), 0) AS total_salary,
+    ROUND(COALESCE(AVG(e.salary), 0), 2) AS avg_salary
+FROM departments d
+LEFT JOIN employees e
+    ON d.department_id = e.department_id
+GROUP BY d.department_id, d.name;
+
+-- Tier 2 — Project status view
+CREATE OR REPLACE VIEW project_status_view AS
+SELECT
+    p.project_id,
+    p.name AS project_name,
+    COUNT(pa.employee_id) AS employee_count,
+    COALESCE(SUM(pa.hours_allocated), 0) AS total_hours,
+    p.budget
+FROM projects p
+LEFT JOIN project_assignments pa
+    ON p.project_id = pa.project_id
+GROUP BY p.project_id, p.name, p.budget;
+
+
+-- Tier 2 — Department stats function returning JSON
+CREATE OR REPLACE FUNCTION get_department_stats(dept_name_input TEXT)
+RETURNS JSON AS $$
+DECLARE
+    result JSON;
+BEGIN
+    SELECT json_build_object(
+        'department_name', d.name,
+        'employee_count', COUNT(DISTINCT e.employee_id),
+        'total_salary', COALESCE(SUM(e.salary), 0),
+        'active_projects', 0
+    )
+    INTO result
+    FROM departments d
+    LEFT JOIN employees e
+        ON d.department_id = e.department_id
+    WHERE d.name = dept_name_input
+    GROUP BY d.name;
+
+    RETURN result;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Tier 3 — Salary history table
+DROP TABLE IF EXISTS salary_history CASCADE;
+
+CREATE TABLE salary_history (
+    salary_history_id SERIAL PRIMARY KEY,
+    employee_id INTEGER NOT NULL REFERENCES employees(employee_id),
+    salary NUMERIC(10,2) NOT NULL CHECK (salary > 0),
+    effective_date DATE NOT NULL
+);
+
+-- Seed historical salary data
+INSERT INTO salary_history (employee_id, salary, effective_date) VALUES
+(1, 68000.00, '2023-01-01'),
+(1, 72000.00, '2024-01-01'),
+(1, 78000.00, '2025-01-01'),
+
+(2, 54000.00, '2023-01-01'),
+(2, 59000.00, '2024-01-01'),
+(2, 63000.00, '2025-01-01'),
+
+(3, 47000.00, '2023-01-01'),
+(3, 52000.00, '2024-01-01'),
+(3, 56000.00, '2025-01-01'),
+
+(4, 61000.00, '2023-01-01'),
+(4, 66000.00, '2024-01-01'),
+(4, 71000.00, '2025-01-01'),
+
+(5, 43000.00, '2023-01-01'),
+(5, 47000.00, '2024-01-01'),
+(5, 51000.00, '2025-01-01');
+
+-- Migration-style insert: current salary snapshot for employees not already in salary_history
+INSERT INTO salary_history (employee_id, salary, effective_date)
+SELECT
+    e.employee_id,
+    e.salary,
+    CURRENT_DATE
+FROM employees e
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM salary_history sh
+    WHERE sh.employee_id = e.employee_id
+);
+
+-- Tier 3 — Salary growth rate by department over time
+WITH department_salary_by_date AS (
+    SELECT
+        d.name AS department_name,
+        sh.effective_date,
+        AVG(sh.salary) AS avg_salary
+    FROM salary_history sh
+    JOIN employees e
+        ON sh.employee_id = e.employee_id
+    JOIN departments d
+        ON e.department_id = d.department_id
+    GROUP BY d.name, sh.effective_date
+),
+growth_calc AS (
+    SELECT
+        department_name,
+        effective_date,
+        avg_salary,
+        LAG(avg_salary) OVER (
+            PARTITION BY department_name
+            ORDER BY effective_date
+        ) AS previous_avg_salary
+    FROM department_salary_by_date
+)
+SELECT
+    department_name,
+    effective_date,
+    ROUND(avg_salary, 2) AS avg_salary,
+    ROUND(previous_avg_salary, 2) AS previous_avg_salary,
+    ROUND(avg_salary - previous_avg_salary, 2) AS salary_growth,
+    ROUND(
+        ((avg_salary - previous_avg_salary) / previous_avg_salary) * 100,
+        2
+    ) AS growth_rate_pct
+FROM growth_calc
+WHERE previous_avg_salary IS NOT NULL
+ORDER BY department_name, effective_date;
+
+
+-- Tier 3 — Employees due for salary review
+SELECT
+    e.employee_id,
+    e.first_name,
+    e.last_name,
+    d.name AS department_name,
+    MAX(sh.effective_date) AS last_salary_change
+FROM employees e
+JOIN departments d
+    ON e.department_id = d.department_id
+JOIN salary_history sh
+    ON e.employee_id = sh.employee_id
+GROUP BY
+    e.employee_id,
+    e.first_name,
+    e.last_name,
+    d.name
+HAVING MAX(sh.effective_date) <= CURRENT_DATE - INTERVAL '12 months'
+ORDER BY last_salary_change;
